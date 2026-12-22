@@ -20,8 +20,9 @@ import functools
 import json
 import logging
 import logging.config
+import os
+import sys
 from contextlib import contextmanager
-from os import getenv
 from typing import Any
 from uuid import UUID
 
@@ -37,6 +38,7 @@ __all__ = [
     'generator_context',
     'JsonFormatter',
     'ReadableFormatter',
+    'JournaldFormatter',
     'GlobalContextFilter',
     'ContextVarFilter',
 ]
@@ -240,6 +242,30 @@ class ReadableFormatter(BaseFormatter):
         return ''.join(f'\n\t{line}' for line in text.splitlines())
 
 
+class JournaldFormatter(ReadableFormatter):
+    """
+    ReadableFormatter output with the `<N>` priority prefix that systemd's
+    journal strips and stores, so that `journalctl -p warning` works.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        prefix = f'<{self._priority(record.levelno)}>'
+        # The journal stores every line as a separate entry.
+        return prefix + super().format(record).replace('\n', f'\n{prefix}')
+
+    @staticmethod
+    def _priority(levelno: int) -> int:
+        if levelno >= logging.CRITICAL:
+            return 2
+        if levelno >= logging.ERROR:
+            return 3
+        if levelno >= logging.WARNING:
+            return 4
+        if levelno >= logging.INFO:
+            return 6
+        return 7
+
+
 class StructuredLogger:
     """
     A structured logging interface over a stdlib logging.Logger.
@@ -310,8 +336,21 @@ class StructuredLogger:
         return StructuredLogger(self._logger, {**self._context, **context})
 
 
+def _stdout_is_journal() -> bool:
+    # Children inherit JOURNAL_STREAM even when their stdout is redirected,
+    # so the variable has to match the actual stream.
+    journal = os.getenv('JOURNAL_STREAM')
+    if not journal:
+        return False
+    try:
+        stat = os.fstat(sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        return False
+    return journal == f'{stat.st_dev}:{stat.st_ino}'
+
+
 def _level_from_env() -> str:
-    value = getenv('LOG_LEVEL', '')
+    value = os.getenv('LOG_LEVEL', '')
     level = value.strip().upper() or 'INFO'
     if not isinstance(logging.getLevelName(level), int):
         raise ValueError(f'LOG_LEVEL={value!r} is not a logging level')
@@ -369,7 +408,7 @@ def configure_logging(
         'console': {
             'class': 'logging.StreamHandler',
             'level': 'DEBUG',
-            'formatter': 'human',
+            'formatter': 'journald' if _stdout_is_journal() else 'human',
             'stream': 'ext://sys.stdout',
         },
         'json_file': {
@@ -400,6 +439,7 @@ def configure_logging(
         'formatters': {
             'json': {'()': JsonFormatter},
             'human': {'()': ReadableFormatter},
+            'journald': {'()': JournaldFormatter},
         },
         'handlers': {**handlers},
         'loggers': {
