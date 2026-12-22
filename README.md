@@ -1,350 +1,307 @@
 # boringlog
 
-**Structured logging for microservices — built on Python's standard library, not around it.**
+**Logging should be boring.** Setting it up rarely is.
 
-Logging should be boring. No new runtime, no parallel logger object to learn, no
-magic. `boringlog` is a thin layer over the standard library `logging` that gives
-you sane defaults in one call, structured fields as keyword arguments, and shared
-context on every line — then gets out of your way.
+Every new project starts with the same chore: a `dictConfig` copied from the last one,
+a JSON formatter, a filter that puts the service name on every line, a `setLevel` for
+each library that talks too much.
+
+boringlog is that chore as one call. Put it at the top of your entry point, and logging
+is set up for the whole project: your modules and the libraries they use.
 
 ```python
-from boringlog import configure_logging, get_logger
+# main.py
+from boringlog import configure_logging
 
-configure_logging(global_context={"source": "api", "worker_id": "w-1"})
+configure_logging(
+    main_handlers=["console", "json_file"],                     # where logs go
+    logger_levels={"httpx": "WARNING", "httpcore": "WARNING"},  # libraries to quiet
+    global_context={"worker": "w-3", "service": "billing"},     # fields for every line
+)
+```
+
+Other modules set nothing up. They take a logger and use it:
+
+```python
+# billing/charges.py
+from billing import gateway
+from boringlog import get_logger, log_context
+
 log = get_logger(__name__)
-log.info("server started", port=8000)
+
+def charge(order):
+    log.info("new order")
+    with log_context(order_id=order.id):           # for every line logged inside
+        log.info("charging", amount=order.amount)  # for this line only
+        gateway.pay(order.amount)
+        log.info("charged")
 ```
 
 ```
-10:35:36 [INFO] [__main__]: server started | port: 8000 | source: api | worker_id: w-1
+10:35:36 [INFO] [billing.charges]: new order | worker: w-3 | service: billing
+10:35:36 [INFO] [billing.charges]: charging | amount: 1999 | order_id: A-17 | worker: w-3 | service: billing
+10:35:36 [WARNING] [billing.gateway]: timed out, retrying | attempt: 2 | order_id: A-17 | worker: w-3 | service: billing
+10:35:37 [INFO] [billing.charges]: charged | order_id: A-17 | worker: w-3 | service: billing
 ```
 
-## Why "boring"?
+The `order_id` appears on every line inside the block, and only there. Look at the
+`billing.gateway` line: that module was never given the id. Search for `A-17` and you
+get every step of that charge, whichever module logged it.
 
-Because boring is a feature. `boringlog` doesn't replace `logging` the way some
-libraries do — it configures it. That means:
+Need more detail? Run with `LOG_LEVEL=DEBUG`: your debug lines appear, `httpx` stays quiet.
 
-- **Nothing new to learn.** It's standard `logging` underneath. Your knowledge,
-  your handlers, your `LOG_LEVEL` all still apply.
-- **Third-party logs come along for free.** Because everything flows through the
-  standard logging machinery, logs from `httpx`, `sqlalchemy`, `uvicorn`, etc. go
-  through the same handlers and carry your global context too.
-- **Zero dependencies.** It's a single, dependency-free module (~350 lines) you
-  can read in one sitting and vendor into any project.
+<details>
+<summary>The same setup with plain <code>logging</code>, about 50 lines</summary>
 
-If you want a feature-rich, opinionated logging *framework*, reach for loguru or
-structlog. If you want your standard library `logging` to just be configured well
-and behave predictably across all your services, that's this.
+```python
+import datetime
+import json
+import logging
+import os
+import sys
 
-## Requirements
+# what every LogRecord has; anything else came in through extra=
+STANDARD = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
 
-Python 3.10+ (uses PEP 604 `X | Y` type unions). No third-party dependencies.
 
-## Installation
+def fields(record):
+    return {k: v for k, v in record.__dict__.items() if k not in STANDARD}
 
-`boringlog` is a single, dependency-free module.
+
+class ContextFilter(logging.Filter):
+    def __init__(self, **context):
+        super().__init__()
+        self.context = context
+
+    def filter(self, record):
+        for key, value in self.context.items():
+            if not hasattr(record, key):
+                setattr(record, key, value)
+        return True
+
+
+class ConsoleFormatter(logging.Formatter):
+    def formatMessage(self, record):
+        line = super().formatMessage(record)
+        return " | ".join([line, *(f"{k}: {v}" for k, v in fields(record).items())])
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        data = {
+            "timestamp": datetime.datetime.fromtimestamp(
+                record.created, tz=datetime.timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            **fields(record),
+        }
+        if record.exc_info:
+            data["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(data, default=str)
+
+
+def setup_logging():
+    context = ContextFilter(worker="w-3", service="billing")
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(ConsoleFormatter(
+        "%(asctime)s [%(levelname)s] [%(name)s]: %(message)s", "%H:%M:%S"))
+    console.addFilter(context)   # on the handler: a filter on a logger misses the libraries
+
+    json_file = logging.FileHandler("logs.jsonl", encoding="utf-8")
+    json_file.setFormatter(JsonFormatter())
+    json_file.addFilter(context)
+
+    root = logging.getLogger()
+    root.handlers[:] = [console, json_file]
+    root.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+    logging.getLogger("httpx").setLevel("WARNING")
+    logging.getLogger("httpcore").setLevel("WARNING")
+```
+
+This is without `log_context`, and every call has to pass its fields as `extra={...}`.
+
+</details>
+
+boringlog configures `logging`, it doesn't replace it: any standard handler works, and
+there are no dependencies. If you want a full framework, use structlog or loguru. If you
+want to set logging up once and forget about it, use this.
+
+## Install
 
 ```bash
 pip install boringlog
 ```
 
-In `requirements.txt`, pinned to a version (recommended):
+Python 3.10+.
 
-```
-boringlog==0.1.0
-```
+## Configuration
 
-Or install from source — latest `main`, or pinned to a tag:
+Call `configure_logging()` once, at the start of the process. It replaces the root
+logger's handlers. Further calls do nothing unless you pass `force=True`.
 
-```bash
-pip install git+https://github.com/kizeev/boringlog.git
-pip install git+https://github.com/kizeev/boringlog.git@v0.1.0
-```
+| Argument         | Default        | Description |
+|------------------|----------------|-------------|
+| `main_handlers`  | `["console"]`  | Built-in handlers: `"console"` (stdout) and `"json_file"`. |
+| `json_log_path`  | `"logs.jsonl"` | File for `"json_file"`. |
+| `logger_levels`  | `None`         | Levels of individual loggers, e.g. `{"httpx": "WARNING"}`. |
+| `global_context` | `None`         | Fields added to every record. |
+| `extra_handlers` | `None`         | More handlers, as `logging.config.dictConfig` dicts. |
+| `force`          | `False`        | Configure again. Levels set by an earlier `logger_levels` stay. |
 
-Or just copy `src/boringlog/` into your project — it has no dependencies.
+The root level comes from the `LOG_LEVEL` environment variable, `INFO` by default. Loggers
+listed in `logger_levels` keep their own level.
 
-## Quick start
+### Your own handlers
 
-Call `configure_logging()` **once**, as early as possible in your process
-entrypoint. Then grab a logger anywhere with `get_logger()`.
-
-```python
-from uuid import uuid4
-from boringlog import configure_logging, get_logger
-
-configure_logging(
-    main_handlers=["console", "json_file"],
-    logger_levels={"httpx": "CRITICAL"},
-    global_context={"source": "extractor", "worker_id": str(uuid4())},
-)
-
-log = get_logger(__name__)
-log.info("worker started", port=8000, mode="batch")
-```
-
-Console output:
-
-```
-10:35:36 [INFO] [__main__]: worker started | port: 8000 | mode: batch | source: extractor | worker_id: 3f2a...
-```
-
-JSON output (one object per line, written to `logs.jsonl` by default):
-
-```json
-{"timestamp": "2026-06-17T10:35:36.561665+00:00", "level": "INFO", "logger": "__main__", "message": "worker started", "port": 8000, "mode": "batch", "source": "extractor", "worker_id": "3f2a..."}
-```
-
-## Logging API
-
-`get_logger()` returns a wrapper with the usual levels. Any keyword argument
-becomes a structured field:
-
-```python
-log = get_logger(__name__)
-
-log.debug("cache lookup", key="user:42", hit=False)
-log.info("request handled", path="/items", status=200, ms=12.4)
-log.warning("retrying", attempt=3, backoff_s=2)
-log.error("upstream failed", url="https://...", status=503)
-```
-
-### Exceptions
-
-Use `.exception()` inside an `except` block to attach a traceback, or pass
-`exc_info=True` to `.error()` / `.critical()`:
-
-```python
-try:
-    risky()
-except ValueError:
-    log.exception("failed to parse payload", payload_id=123)
-```
-
-## Context
-
-There are three ways to attach context, and they answer different questions.
-
-**Global context** — set once in `configure_logging(global_context=...)`. These
-fields land on *every* log line in the process, from any logger, including
-third-party libraries. This is where process-wide identifiers belong: service
-name, worker id, deployment region, build version.
-
-```python
-configure_logging(global_context={"source": "api", "version": "1.4.2"})
-```
-
-**Per-logger context** — bound to a single logger via `get_logger(name, context=...)`.
-These fields are merged into every call made through that wrapper. Use it for a
-component or subsystem identifier.
-
-```python
-log = get_logger("api.billing", context={"component": "billing"})
-log.info("charge created", amount=1999)  # carries component=billing
-```
-
-You can also derive a child wrapper with extra bound fields via `.bind()`:
-
-```python
-req_log = log.bind(request_id="abc-123")
-req_log.info("validating")   # carries component=billing and request_id=abc-123
-```
-
-**Scope-local context** — set with `log_context(...)` (or `bind_context()`),
-scoped to the current job, request, or task. Every log emitted while the block
-is active carries the fields — from *any* logger, including nested functions
-with their own loggers and third-party libraries — without threading a logger
-through your call stack. It is safe under concurrency: each `asyncio` task (and
-each thread) gets its own copy, so values never leak between jobs.
-
-```python
-from boringlog import log_context, get_logger
-
-log = get_logger(__name__)
-
-def process_job(job):
-    with log_context(job_id=job.id):
-        log.info("started")     # carries job_id
-        handle(job)             # every log inside, from anywhere, carries job_id
-    # outside the block, job_id is gone
-```
-
-For frameworks where a context manager doesn't fit (e.g. middleware), use the
-token form directly:
-
-```python
-from boringlog import bind_context, reset_context
-
-token = bind_context(request_id=req.id, user_id=req.user)
-try:
-    handle(req)
-finally:
-    reset_context(token)
-```
-
-**Generators caveat.** Generators share their caller's context, so a
-`log_context(...)` block that spans a `yield` stays active in the consumer
-between iterations — scope-local fields can "leak" onto the consumer's logs.
-If that matters (e.g. a per-parser marker leaking onto a worker's logs),
-decorate the generator function with `@isolate_generator`: it advances the
-generator in its own context copy, so context set *inside* stays invisible to
-the consumer, while context the consumer already had (e.g. `job_id`) remains
-visible inside. The consumer keeps iterating normally — no special code.
-
-```python
-from boringlog import isolate_generator, log_context
-
-@isolate_generator
-def start_extracting(self):
-    with log_context(parser_marker=self.parser.path):
-        ...
-        yield from self.extract(request)   # parser_marker won't leak to the consumer
-```
-
-When the whole generator should run under the same fields, `generator_context(**fields)`
-collapses the decorator and the `with` into one line. Values may be static or
-callables resolved against the call arguments (e.g. to read `self`):
-
-```python
-from boringlog import generator_context
-
-@generator_context(parser_marker=lambda self: self.parser.path)
-def start_extracting(self):
-    ...                                    # no inner `with`; body un-indented
-    yield from self.extract(request)
-```
-
-Precedence, from strongest to weakest: explicit per-call keyword arguments >
-per-logger bound context (`.bind()` / `get_logger(context=...)`) > scope-local
-context (`log_context`) > global context. A stronger field is never overwritten
-by a weaker one.
-
-## Configuration reference
-
-`configure_logging(...)` accepts:
-
-| Argument           | Type                | Default          | Description |
-|--------------------|---------------------|------------------|-------------|
-| `main_handlers`    | `list[str]`         | `["console"]`    | Built-in handlers to enable: `"console"` (stdout, human format) and/or `"json_file"`. |
-| `extra_handlers`   | `dict[str, dict]`   | `{}`             | Additional `dictConfig` handler definitions to merge in. |
-| `logger_levels`    | `dict[str, str]`    | `{}`             | Per-logger level overrides, e.g. `{"httpx": "CRITICAL"}`. |
-| `json_log_path`    | `str`               | `"logs.jsonl"`   | Path for the JSON file handler (used when `json_file` is enabled). |
-| `global_context`   | `dict[str, Any]`    | `None`           | Fields injected into every log record across the process. |
-| `force`            | `bool`              | `False`          | Reconfigure even if logging was already configured. |
-
-The root log level is read from the `LOG_LEVEL` environment variable
-(default `INFO`). Handlers themselves accept `DEBUG`, so changing `LOG_LEVEL`
-is enough to widen or narrow output.
-
-```bash
-LOG_LEVEL=DEBUG python -m myservice
-```
-
-### Custom handlers
-
-`extra_handlers` takes standard `dictConfig` handler dicts. Reference the
-built-in `"json"` or `"human"` formatters by name:
+`extra_handlers` takes any `logging` handler. All fields reach it, as they do the
+built-in ones. Formatters are available by name: `"human"`, `"json"`, `"journald"`.
 
 ```python
 configure_logging(
-    main_handlers=["console"],
     extra_handlers={
-        "errors_file": {
+        "file": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filename": "billing.jsonl",
+            "maxBytes": 10_000_000,
+            "backupCount": 5,
+            "formatter": "json",
+        },
+        "errors": {
             "class": "logging.FileHandler",
             "filename": "errors.log",
             "level": "ERROR",
+            "formatter": "human",
+        },
+    },
+)
+```
+
+### JSON
+
+The `"json_file"` handler writes one JSON object per line, ready for a log collector or `jq`:
+
+```bash
+jq -c 'select(.order_id == "A-17" and .level == "WARNING")' logs.jsonl
+```
+
+```json
+{"timestamp":"2026-06-17T10:35:36.561665+00:00","level":"WARNING","logger":"billing.gateway","message":"timed out, retrying","attempt":2,"order_id":"A-17","worker":"w-3","service":"billing"}
+```
+
+For JSON on stdout, as containers usually need:
+
+```python
+configure_logging(
+    main_handlers=[],
+    extra_handlers={
+        "stdout": {
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stdout",
             "formatter": "json",
         },
     },
 )
 ```
 
-## Real-world example: a queue worker
+### systemd
 
-A worker pulls jobs off a queue (RabbitMQ here), runs an extractor with one or
-more parsers per job, and ships logs to the console, a JSON file, and Graylog —
-all carrying the right identifiers without threading them through every call.
+When stdout is connected to the systemd journal, console lines carry their priority,
+so filtering by level works with no setup:
 
-Configure once at startup. `source`/`worker_id` are global, third-party noise is
-turned down, and a GELF handler is added with no extra code (the service depends
-on `graypy`; boringlog stays dependency-free):
-
-```python
-from uuid import uuid4
-from boringlog import configure_logging, get_logger, log_context
-
-configure_logging(
-    main_handlers=["console", "json_file"],
-    extra_handlers={
-        "graylog": {
-            "level": "INFO",
-            "class": "graypy.GELFTCPHandler",
-            "host": "127.0.0.1",
-            "port": 12201,
-            "localname": SERVICE_NAME,
-        },
-    },
-    logger_levels={"httpx": "CRITICAL", "pika": "CRITICAL"},
-    global_context={"source": SERVICE_NAME, "worker_id": str(uuid4())},
-)
-
-logger = get_logger("worker")
+```bash
+journalctl -u myservice -p warning
 ```
 
-Scope `job_id` to the whole job — every log during processing carries it,
-including the extractor's and the parser's, and `_job_id` reaches Graylog as a
-searchable field:
+### uvicorn
+
+uvicorn installs its own log handlers. Turn them off to get its logs in the same format:
 
 ```python
-def process_job(self, body):
-    data = json.loads(body)
-    job_id = data["job_id"]
-
-    with log_context(job_id=job_id):
-        logger.info("Processing job", parser=data["parser_path"])
-        extractor = Extractor(job_id=job_id, parser_path=data["parser_path"])
-        for msg in extractor.start_extracting():
-            self.send_result_to_queue(job_id, msg)
-        logger.info("Job done")
+configure_logging()
+uvicorn.run(app, log_config=None)
 ```
 
-Inside the extractor, scope `parser_marker` to the parser run with one decorator.
-It binds the marker for the whole generator and keeps it from leaking onto the
-worker's own logs between yields:
+If you start it from the command line, call
+`configure_logging(logger_levels={"uvicorn": "INFO"})` at the top of your app's module.
+
+## Logging
 
 ```python
-from boringlog import get_logger, generator_context
+log.warning("retrying", attempt=3)
 
-logger = get_logger("worker.extractor")
-
-class Extractor:
-    @generator_context(parser_marker=lambda self: self.parser.path)
-    def start_extracting(self):
-        logger.info("Run extractor")          # carries job_id + parser_marker
-        for request in self.parser.start():
-            yield from self.extract(request)   # parser_marker won't leak to the worker
-        logger.info("Finish extractor")
+try:
+    risky()
+except ValueError:
+    log.exception("failed to parse payload", payload_id=123)  # adds the traceback
 ```
 
-The result, per layer: every line has `source` and `worker_id`; everything within
-a job has `job_id`; everything emitted while a parser runs (extractor logs, the
-parser's own logs, even a third-party library it calls) additionally has
-`parser_marker`. None of it is passed by hand.
+Fields are the point, but the usual arguments work too: `log.info("user %s", name)`,
+`exc_info`, `stack_info`, `stacklevel`.
 
-## Notes & behavior
+## Context
 
-- **Reserved field names are safe.** If you pass a field whose name collides
-  with a `LogRecord` attribute (`module`, `name`, `message`, `msg`, `args`, …),
-  it is automatically namespaced with a `ctx_` prefix instead of raising. So
-  `log.info("x", module="parser")` logs `ctx_module: parser`.
-- **Timestamps.** JSON output uses timezone-aware UTC ISO-8601
-  (`...T10:35:36.561665+00:00`) for safe cross-service correlation. The console
-  formatter shows local `HH:MM:SS` for readability.
-- **Import order doesn't matter.** Existing loggers created before
-  `configure_logging()` keep working — they are not disabled.
-- **Non-JSON-serializable values** (`datetime`, `date`, `set`, `UUID`, …) are
-  encoded gracefully, with a string fallback so a log call never fails to
-  serialize.
+Use `global_context` for what never changes in the process, and `log_context` for one
+order, request or job. Libraries get both. Here `httpx` is not quieted:
+
+```python
+with log_context(order_id=order.id):
+    response = httpx.post(PAYMENTS_URL, json={"amount": order.amount})
+    if response.is_error:
+        log.error("payment failed", status=response.status_code)
+```
+
+```
+10:35:36 [INFO] [httpx]: HTTP Request: POST https://pay.example.com/charge "HTTP/1.1 503 Service Unavailable" | order_id: A-17 | worker: w-3 | service: billing
+10:35:36 [ERROR] [billing.charges]: payment failed | status: 503 | order_id: A-17 | worker: w-3 | service: billing
+```
+
+| Context    | Set with                                     | Appears on                                   |
+|------------|----------------------------------------------|----------------------------------------------|
+| Global     | `configure_logging(global_context={...})`    | every record in the process                  |
+| Scope      | `with log_context(...)`                      | every record inside the block, from any logger |
+| Per logger | `get_logger(name, context={...})`, `log.bind(...)` | records made through that logger object |
+
+If the same field is set in several places, the most specific one wins:
+call arguments, then per logger, then scope, then global.
+
+Concurrent asyncio tasks don't mix their scope context. A new thread starts without it (by
+default), so open a `log_context` inside the thread. Where a `with` block doesn't fit,
+use `token = bind_context(...)` and `reset_context(token)`.
+
+### Generators
+
+A `log_context` around a `yield` leaks into the code that consumes the generator.
+Use a decorator instead:
+
+```python
+from boringlog import generator_context
+
+@generator_context(page=lambda url: url)
+def parse(url):
+    log.info("parsing")                # has page
+    yield from extract_items(url)
+
+for item in parse("/cars?page=2"):
+    log.info("saved", id=item.id)      # doesn't
+```
+
+A value can be static or a function of the call's arguments. If you need `log_context`
+inside the body, use `@isolate_generator`. Both are for plain iteration of regular
+generators: no `async`, no `.send()`.
+
+## Good to know
+
+- A field named like a `LogRecord` attribute (`name`, `module`, ...) gets a `ctx_`
+  prefix. In JSON so do `level`, `logger` and `timestamp`.
+- Fields starting with `_` are not printed.
+- A value JSON can't represent is written as text; the record is never dropped for it.
+- JSON timestamps are UTC, console time is local.
+- The console format prints newlines as they are. Use JSON if you log untrusted input
+  and need one record per line.
+- `"json_file"` doesn't rotate. For rotation use `RotatingFileHandler`, as shown above.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](https://github.com/kizeev/boringlog/blob/main/LICENSE). Changes are listed in the [changelog](https://github.com/kizeev/boringlog/blob/main/CHANGELOG.md).

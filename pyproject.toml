@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "boringlog"
-version = "0.1.0"
-description = "Structured logging for microservices — built on Python's standard library, not around it."
+dynamic = ["version"]
+description = "Set up Python's standard logging for a whole project in one call: handlers, library levels, fields on every line."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -28,18 +28,23 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: System :: Logging",
     "Typing :: Typed",
 ]
 dependencies = []
 
-[project.optional-dependencies]
-dev = ["pytest"]
-
 [project.urls]
 Homepage = "https://github.com/kizeev/boringlog"
 Repository = "https://github.com/kizeev/boringlog"
 Issues = "https://github.com/kizeev/boringlog/issues"
+Changelog = "https://github.com/kizeev/boringlog/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = ["mypy", "pytest"]
+
+[tool.hatch.version]
+path = "src/boringlog/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/boringlog"]
