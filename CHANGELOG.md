@@ -16,6 +16,11 @@
 - JSON: fields named `level`, `logger` or `timestamp` are written as `ctx_level`,
   `ctx_logger`, `ctx_timestamp`; they used to replace the real values.
 - JSON: non-ASCII text is no longer escaped; `NaN` and `Infinity` become strings.
+- `stack_info` and `stacklevel` are now logging arguments, no longer fields.
+
+### Removed
+
+- The `dev` extra. Development tools are in a dependency group.
 
 ### Fixed
 

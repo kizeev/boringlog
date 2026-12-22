@@ -46,7 +46,7 @@ def charge(order):
 
 The `order_id` appears on every line inside the block, and only there. Look at the
 `billing.gateway` line: that module was never told about the order. Search for `A-17`
-and you get the whole story.
+and you get every step of that charge, whichever module logged it.
 
 Need more detail? Run with `LOG_LEVEL=DEBUG`: your debug lines appear, `httpx` stays quiet.
 
@@ -224,7 +224,7 @@ uvicorn.run(app, log_config=None)
 ```
 
 If you start it from the command line, call
-`configure_logging(logger_levels={"uvicorn": "INFO"})` in your app's startup code.
+`configure_logging(logger_levels={"uvicorn": "INFO"})` at the top of your app's module.
 
 ## Logging
 
@@ -253,8 +253,8 @@ with log_context(order_id=order.id):
 ```
 
 ```
-10:35:36 [INFO] [httpx]: HTTP Request: POST https://pay.example.com/charge "HTTP/1.1 503 Service Unavailable" | order_id: A-17 | service: billing
-10:35:36 [ERROR] [billing.charges]: payment failed | status: 503 | order_id: A-17 | service: billing
+10:35:36 [INFO] [httpx]: HTTP Request: POST https://pay.example.com/charge "HTTP/1.1 503 Service Unavailable" | order_id: A-17 | worker: w-3 | service: billing
+10:35:36 [ERROR] [billing.charges]: payment failed | status: 503 | order_id: A-17 | worker: w-3 | service: billing
 ```
 
 | Context    | Set with                                     | Appears on                                   |
