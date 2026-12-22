@@ -22,7 +22,6 @@ import logging
 import logging.config
 from contextlib import contextmanager
 from os import getenv
-from sys import stdout
 from typing import Any
 from uuid import UUID
 
@@ -51,6 +50,8 @@ STANDARD_LOG_ATTRS = {
     'funcName', 'levelname', 'levelno', 'lineno', 'module', 'msecs', 'message',
     'msg', 'name', 'pathname', 'process', 'processName', 'relativeCreated',
     'stack_info', 'thread', 'threadName', 'taskName',
+    # uvicorn's copy of the message with ANSI codes
+    'color_message',
 }
 
 # Keys that cannot be placed in a record's __dict__ via `extra=` without the
@@ -144,6 +145,35 @@ class CustomJsonEncoder(json.JSONEncoder):
             return str(o)  # last-resort fallback, never crash a log call
 
 
+def _safe_repr(value: Any) -> str:
+    try:
+        return repr(value)
+    except Exception:
+        return f'<unprintable {type(value).__name__}>'
+
+
+def _dump_json(value: Any) -> str:
+    return json.dumps(
+        value, cls=CustomJsonEncoder, ensure_ascii=False, allow_nan=False)
+
+
+def _dump_record(fields: dict[str, Any]) -> str:
+    """Serialize a record; a field JSON can't represent becomes its repr."""
+    try:
+        text = _dump_json(fields)
+    except Exception:
+        safe: dict[str, Any] = {}
+        for key, value in fields.items():
+            try:
+                _dump_json(value)
+                safe[key] = value
+            except Exception:
+                safe[key] = _safe_repr(value)
+        text = _dump_json(safe)
+    # A lone surrogate can't be written as UTF-8; \udXXX is its JSON escape.
+    return text.encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
 class BaseFormatter(logging.Formatter):
     """Base class to extract user-supplied structured fields from a record."""
 
@@ -166,12 +196,15 @@ class JsonFormatter(BaseFormatter):
             'logger': record.name,
             'message': record.getMessage(),
         }
-        log_object.update(self._get_extra_fields(record))
+        for key, value in self._get_extra_fields(record).items():
+            log_object[f'ctx_{key}' if key in log_object else key] = value
 
         if record.exc_info:
             log_object['exc_info'] = self.formatException(record.exc_info)
+        if record.stack_info:
+            log_object['stack_info'] = self.formatStack(record.stack_info)
 
-        return json.dumps(log_object, cls=CustomJsonEncoder)
+        return _dump_record(log_object)
 
 
 class ReadableFormatter(BaseFormatter):
@@ -196,22 +229,26 @@ class ReadableFormatter(BaseFormatter):
             log_line += ' | ' + ' | '.join(extra_params)
 
         if record.exc_info:
-            error_text = self.formatException(record.exc_info)
-            indented_error = '\n'.join(
-                '\t' + line for line in error_text.splitlines())
-            log_line += f'\n{indented_error}'
+            log_line += self._indent(self.formatException(record.exc_info))
+        if record.stack_info:
+            log_line += self._indent(self.formatStack(record.stack_info))
 
         return log_line
+
+    @staticmethod
+    def _indent(text: str) -> str:
+        return ''.join(f'\n\t{line}' for line in text.splitlines())
 
 
 class StructuredLogger:
     """
     A structured logging interface over a stdlib logging.Logger.
 
-    Extra fields are passed as keyword arguments. Optional per-logger `context`
-    is bound to the logger and merged into every call (explicit call kwargs win
-    on key conflicts). Field keys that collide with reserved LogRecord
-    attributes are namespaced automatically, so a log call can never raise.
+    Extra fields are passed as keyword arguments; `%`-style positional args,
+    `exc_info`, `stack_info` and `stacklevel` work as in the stdlib. Optional
+    per-logger `context` is merged into every call (explicit call kwargs win).
+    Field keys that collide with reserved LogRecord attributes are namespaced
+    with a `ctx_` prefix.
 
     Example:
         >>> logger = get_logger(__name__, context={'component': 'parser'})
@@ -224,49 +261,67 @@ class StructuredLogger:
         context: dict[str, Any] | None = None,
     ):
         self._logger = logger
-        self._context = context or {}
+        self._context = dict(context or {})
 
     def _log(
-        self, level: int, msg: str, /, exc_info: bool = False, **kwargs: Any
+        self,
+        level: int,
+        msg: str,
+        args: tuple[Any, ...],
+        /,
+        exc_info: Any = None,
+        stack_info: bool = False,
+        stacklevel: int = 1,
+        **kwargs: Any,
     ) -> None:
         if not self._logger.isEnabledFor(level):
             return
-        merged = {**self._context, **kwargs}
         self._logger.log(
-            level, msg, exc_info=exc_info, extra=_sanitize_fields(merged))
+            level, msg, *args,
+            exc_info=exc_info,
+            stack_info=stack_info,
+            stacklevel=stacklevel + 2,  # skip _log() and its public caller
+            extra=_sanitize_fields({**self._context, **kwargs}))
 
     # `msg` is positional-only (`/`) so a structured field literally named
     # "msg" lands in **kwargs instead of colliding with the parameter.
-    def debug(self, msg: str, /, **kwargs: Any) -> None:
-        self._log(logging.DEBUG, msg, **kwargs)
+    def debug(self, msg: str, /, *args: Any, **kwargs: Any) -> None:
+        self._log(logging.DEBUG, msg, args, **kwargs)
 
-    def info(self, msg: str, /, **kwargs: Any) -> None:
-        self._log(logging.INFO, msg, **kwargs)
+    def info(self, msg: str, /, *args: Any, **kwargs: Any) -> None:
+        self._log(logging.INFO, msg, args, **kwargs)
 
-    def warning(self, msg: str, /, **kwargs: Any) -> None:
-        self._log(logging.WARNING, msg, **kwargs)
+    def warning(self, msg: str, /, *args: Any, **kwargs: Any) -> None:
+        self._log(logging.WARNING, msg, args, **kwargs)
 
-    def error(self, msg: str, /, exc_info: bool = False, **kwargs: Any) -> None:
-        self._log(logging.ERROR, msg, exc_info=exc_info, **kwargs)
+    def error(self, msg: str, /, *args: Any, **kwargs: Any) -> None:
+        self._log(logging.ERROR, msg, args, **kwargs)
 
-    def critical(
-        self, msg: str, /, exc_info: bool = False, **kwargs: Any
-    ) -> None:
-        self._log(logging.CRITICAL, msg, exc_info=exc_info, **kwargs)
+    def critical(self, msg: str, /, *args: Any, **kwargs: Any) -> None:
+        self._log(logging.CRITICAL, msg, args, **kwargs)
 
-    def exception(self, msg: str, /, **kwargs: Any) -> None:
+    def exception(self, msg: str, /, *args: Any, **kwargs: Any) -> None:
         """Log an error with traceback. Call from within an except block."""
-        self._log(logging.ERROR, msg, exc_info=True, **kwargs)
+        kwargs.setdefault('exc_info', True)
+        self._log(logging.ERROR, msg, args, **kwargs)
 
     def bind(self, **context: Any) -> 'StructuredLogger':
         """Return a new logger with additional bound context."""
         return StructuredLogger(self._logger, {**self._context, **context})
 
 
+def _level_from_env() -> str:
+    value = getenv('LOG_LEVEL', '')
+    level = value.strip().upper() or 'INFO'
+    if not isinstance(logging.getLevelName(level), int):
+        raise ValueError(f'LOG_LEVEL={value!r} is not a logging level')
+    return level
+
+
 def configure_logging(
     main_handlers: list[str] | None = None,
     extra_handlers: dict[str, dict[str, Any]] | None = None,
-    logger_levels: dict[str, str] | None = None,
+    logger_levels: dict[str, str | int] | None = None,
     json_log_path: str = 'logs.jsonl',
     global_context: dict[str, Any] | None = None,
     force: bool = False,
@@ -308,14 +363,14 @@ def configure_logging(
     if logger_levels is None:
         logger_levels = {}
 
-    level = getenv('LOG_LEVEL', 'INFO').upper()
+    level = _level_from_env()
 
     main_handlers_dict = {
         'console': {
             'class': 'logging.StreamHandler',
             'level': 'DEBUG',
             'formatter': 'human',
-            'stream': stdout,
+            'stream': 'ext://sys.stdout',
         },
         'json_file': {
             'class': 'logging.FileHandler',
@@ -337,7 +392,7 @@ def configure_logging(
     handlers.update(extra_handlers)
     handlers_list = list(handlers.keys())
 
-    config = {
+    config: dict[str, Any] = {
         'version': 1,
         # False: do not silently kill loggers created before this call (e.g.
         # module-level loggers in already-imported modules).
@@ -356,17 +411,18 @@ def configure_logging(
     }
 
     for logger_name, logger_level in logger_levels.items():
-        config['loggers'][logger_name] = {
-            'handlers': handlers_list,
-            'level': logger_level,
-            'propagate': False,
-        }
+        # 'root' is the root logger too: keep its handlers.
+        name = '' if logger_name == 'root' else logger_name
+        # dictConfig drops the logger's own handlers, so records must propagate.
+        config['loggers'].setdefault(name, {'propagate': True})['level'] = (
+            logger_level.upper() if isinstance(logger_level, str)
+            else logger_level)
 
     logging.config.dictConfig(config)
 
     # Attach context at the HANDLER level so it lands on every record reaching
-    # the handler, regardless of originating logger. Handler instances are
-    # shared across all configured loggers, so root's handlers cover them.
+    # the handler, regardless of originating logger. Only root has handlers;
+    # every other logger propagates to it.
     root_handlers = logging.getLogger().handlers
     # Dynamic, scope-local context is ALWAYS available (bind_context/log_context).
     for handler in root_handlers:
@@ -450,8 +506,8 @@ def isolate_generator(genfunc):
             while True:
                 try:
                     item = ctx.run(next, gen)
-                except StopIteration:
-                    return
+                except StopIteration as stop:
+                    return stop.value
                 yield item
         finally:
             ctx.run(gen.close)
@@ -497,8 +553,8 @@ def generator_context(**fields: Any):
                 while True:
                     try:
                         item = ctx.run(next, gen)
-                    except StopIteration:
-                        return
+                    except StopIteration as stop:
+                        return stop.value
                     yield item
             finally:
                 ctx.run(gen.close)
