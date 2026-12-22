@@ -45,8 +45,8 @@ def charge(order):
 ```
 
 The `order_id` appears on every line inside the block, and only there. Look at the
-`billing.gateway` line: that module was never told about the order. Search for `A-17`
-and you get every step of that charge, whichever module logged it.
+`billing.gateway` line: that module was never given the id. Search for `A-17` and you
+get every step of that charge, whichever module logged it.
 
 Need more detail? Run with `LOG_LEVEL=DEBUG`: your debug lines appear, `httpx` stays quiet.
 
