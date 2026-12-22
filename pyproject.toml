@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "boringlog"
 dynamic = ["version"]
-description = "Structured logging for microservices — built on Python's standard library, not around it."
+description = "Set up Python's standard logging for a whole project in one call: handlers, library levels, fields on every line."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
