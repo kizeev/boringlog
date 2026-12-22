@@ -7,26 +7,32 @@ boringlog sets up Python's standard `logging` in one call, lets you pass fields 
 keyword arguments, and puts shared context on every line. Then it gets out of your way.
 
 ```python
-from boringlog import configure_logging, get_logger
+import httpx
+from boringlog import configure_logging, get_logger, log_context
 
-configure_logging(global_context={"source": "api"})
-log = get_logger(__name__)
+configure_logging(global_context={"service": "billing"})
+log = get_logger("billing")
 
-log.info("server started", port=8000)
+def charge(order):
+    with log_context(order_id=order.id):
+        log.info("charging", amount=order.amount)
+        response = httpx.post(PAYMENTS_URL, json={"amount": order.amount})
+        if response.is_error:
+            log.error("payment failed", status=response.status_code)
 ```
 
 ```
-10:35:36 [INFO] [__main__]: server started | port: 8000 | source: api
+10:35:36 [INFO] [billing]: charging | amount: 1999 | order_id: A-17 | service: billing
+10:35:36 [INFO] [httpx]: HTTP Request: POST https://pay.example.com/charge "HTTP/1.1 503 Service Unavailable" | order_id: A-17 | service: billing
+10:35:36 [ERROR] [billing]: payment failed | status: 503 | order_id: A-17 | service: billing
 ```
 
-The same record as JSON:
+Look at the second line. It was logged by `httpx`, which knows nothing about your orders,
+and it still has the `order_id`. Search for `A-17` and you get the whole story of that
+order, whichever module or library logged it.
 
-```json
-{"timestamp": "2026-06-17T10:35:36.561665+00:00", "level": "INFO", "logger": "__main__", "message": "server started", "port": 8000, "source": "api"}
-```
-
-It configures `logging` instead of replacing it, so any standard handler works, and
-logs from libraries like `httpx` get the same format and context. No dependencies.
+It configures `logging` instead of replacing it, so any standard handler works
+and the libraries you use need no changes. No dependencies.
 
 If you want a full logging framework, use structlog or loguru. If you want logging
 you can forget about, use this.
@@ -65,15 +71,23 @@ Fields are the point, but the usual arguments work too: `log.info("user %s", nam
 If the same field is set in several places, the most specific one wins:
 call arguments, then per logger, then scope, then global.
 
+Scope context stays correct when jobs run at the same time:
+
 ```python
-from boringlog import get_logger, log_context
+async def import_feed(name):
+    with log_context(feed=name):
+        log.info("started")
+        items = await download(name)
+        log.info("done", items=len(items))
 
-log = get_logger(__name__)
+await asyncio.gather(import_feed("cars"), import_feed("flats"))
+```
 
-def process(job):
-    with log_context(job_id=job.id):
-        log.info("started")   # has job_id
-        handle(job)           # so does everything logged in here, by any library
+```
+10:35:36 [INFO] [feeds]: started | feed: cars
+10:35:36 [INFO] [feeds]: started | feed: flats
+10:35:37 [INFO] [feeds]: done | items: 310 | feed: flats
+10:35:38 [INFO] [feeds]: done | items: 1250 | feed: cars
 ```
 
 Where a `with` block doesn't fit, use `token = bind_context(...)` and
@@ -90,10 +104,18 @@ a `yield` leaks into the consumer. Use a decorator instead:
 ```python
 from boringlog import generator_context
 
-@generator_context(parser=lambda self: self.name)
-def parse(self):
-    log.info("parsing")   # has parser; the consumer's records don't
-    yield from self.items()
+@generator_context(page=lambda url: url)
+def parse(url):
+    log.info("parsing")
+    yield from extract_items(url)
+
+for item in parse("/cars?page=2"):
+    log.info("saved", id=item.id)
+```
+
+```
+10:35:36 [INFO] [feeds]: parsing | page: /cars?page=2
+10:35:36 [INFO] [feeds]: saved | id: 501
 ```
 
 A value can be static or a function of the call's arguments. If you need `log_context`
@@ -116,8 +138,20 @@ logger's handlers. Further calls do nothing unless you pass `force=True`.
 
 The root level comes from the `LOG_LEVEL` environment variable, `INFO` by default.
 
-### JSON to stdout
+### JSON
 
+`configure_logging(main_handlers=["console", "json_file"])` also writes every record to a
+file, one JSON object per line, ready for a log collector or `jq`:
+
+```bash
+jq -c 'select(.order_id == "A-17" and .level == "ERROR")' logs.jsonl
+```
+
+```json
+{"timestamp":"2026-06-17T10:35:36.561665+00:00","level":"ERROR","logger":"billing","message":"payment failed","status":503,"order_id":"A-17","service":"billing"}
+```
+
+To write JSON to stdout instead, as containers usually need, add your own handler.
 Extra handlers can use the built-in formatters by name: `"human"`, `"json"`, `"journald"`.
 
 ```python
