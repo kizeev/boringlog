@@ -1,10 +1,10 @@
 # boringlog
 
-**Structured logging for microservices, built on Python's standard library.**
+**Logging should be boring.**
 
-One call configures the standard `logging` module. After that you pass fields as
-keyword arguments, and shared context appears on every line, including lines from
-third-party libraries. No dependencies.
+You shouldn't have to think about it: no new runtime, no framework, no magic.
+boringlog sets up Python's standard `logging` in one call, lets you pass fields as
+keyword arguments, and puts shared context on every line. Then it gets out of your way.
 
 ```python
 from boringlog import configure_logging, get_logger
@@ -25,8 +25,11 @@ The same record as JSON:
 {"timestamp": "2026-06-17T10:35:36.561665+00:00", "level": "INFO", "logger": "__main__", "message": "server started", "port": 8000, "source": "api"}
 ```
 
-If you want a full logging framework, use structlog or loguru. If you want the
-standard `logging` configured well, the same way in every service, use this.
+It configures `logging` instead of replacing it, so any standard handler works, and
+logs from libraries like `httpx` get the same format and context. No dependencies.
+
+If you want a full logging framework, use structlog or loguru. If you want logging
+you can forget about, use this.
 
 ## Install
 
