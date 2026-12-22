@@ -2,7 +2,7 @@
 Structured logging utilities for standardizing logs across microservices.
 
 Quick start:
-    from .logger import configure_logging, get_logger
+    from boringlog import configure_logging, get_logger
 
     # Call once, as early as possible, in the process entrypoint.
     configure_logging(
@@ -22,8 +22,9 @@ import logging
 import logging.config
 import os
 import sys
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar, cast
 from uuid import UUID
 
 __all__ = [
@@ -44,6 +45,9 @@ __all__ = [
 ]
 
 _CONFIGURED = False
+
+_GenFunc = TypeVar('_GenFunc', bound=Callable[..., Iterator[Any]])
+_ContextToken = contextvars.Token[dict[str, Any] | None]
 
 # Attributes that the stdlib puts on every LogRecord. Anything NOT in this set
 # (and not starting with '_') is treated as a user-supplied structured field.
@@ -476,7 +480,7 @@ def configure_logging(
     _CONFIGURED = True
 
 
-def bind_context(**fields: Any) -> contextvars.Token:
+def bind_context(**fields: Any) -> _ContextToken:
     """
     Add fields to the current scope's logging context. Every subsequent log in
     this scope (asyncio task / thread) carries them, from any logger.
@@ -488,18 +492,18 @@ def bind_context(**fields: Any) -> contextvars.Token:
     return _context_var.set({**current, **_sanitize_fields(fields)})
 
 
-def reset_context(token: contextvars.Token) -> None:
+def reset_context(token: _ContextToken) -> None:
     """Restore the logging context to the state captured by bind_context()."""
     _context_var.reset(token)
 
 
-def clear_context() -> contextvars.Token:
+def clear_context() -> _ContextToken:
     """Drop all scope-local context. Returns a token to restore it."""
     return _context_var.set({})
 
 
 @contextmanager
-def log_context(**fields: Any):
+def log_context(**fields: Any) -> Iterator[None]:
     """
     Scope job/request-level fields onto all logs within the block.
 
@@ -513,7 +517,7 @@ def log_context(**fields: Any):
         reset_context(token)
 
 
-def isolate_generator(genfunc):
+def isolate_generator(genfunc: _GenFunc) -> _GenFunc:
     """
     Decorator for a generator function whose body sets scope-local context
     (via log_context / bind_context) that must NOT leak to the code consuming
@@ -537,8 +541,8 @@ def isolate_generator(genfunc):
     instead.
     """
     @functools.wraps(genfunc)
-    def wrapper(*args: Any, **kwargs: Any):
-        gen = genfunc(*args, **kwargs)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        gen: Any = genfunc(*args, **kwargs)
         # Snapshot taken on first iteration -> inherits the consumer's context
         # (e.g. an outer log_context) while isolating changes made inside.
         ctx = contextvars.copy_context()
@@ -551,10 +555,10 @@ def isolate_generator(genfunc):
                 yield item
         finally:
             ctx.run(gen.close)
-    return wrapper
+    return cast(_GenFunc, wrapper)
 
 
-def generator_context(**fields: Any):
+def generator_context(**fields: Any) -> Callable[[_GenFunc], _GenFunc]:
     """
     Decorator that runs a generator function isolated AND with the given
     scope-local fields bound for its entire run. It is `isolate_generator` +
@@ -579,10 +583,10 @@ def generator_context(**fields: Any):
     Note: a field value that is itself callable will be *called* to resolve it.
     To log a callable as a value, set it inside the body via log_context().
     """
-    def decorate(genfunc):
+    def decorate(genfunc: _GenFunc) -> _GenFunc:
         @functools.wraps(genfunc)
-        def wrapper(*args: Any, **kwargs: Any):
-            gen = genfunc(*args, **kwargs)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            gen: Any = genfunc(*args, **kwargs)
             ctx = contextvars.copy_context()
             resolved = {
                 key: (value(*args, **kwargs) if callable(value) else value)
@@ -598,7 +602,7 @@ def generator_context(**fields: Any):
                     yield item
             finally:
                 ctx.run(gen.close)
-        return wrapper
+        return cast(_GenFunc, wrapper)
     return decorate
 
 
