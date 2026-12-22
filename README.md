@@ -16,7 +16,7 @@ from boringlog import configure_logging
 configure_logging(
     main_handlers=["console", "json_file"],                     # where logs go
     logger_levels={"httpx": "WARNING", "httpcore": "WARNING"},  # libraries to quiet
-    global_context={"service": "billing", "worker": "w-3"},     # fields for every line
+    global_context={"worker": "w-3", "service": "billing"},     # fields for every line
 )
 ```
 
@@ -38,10 +38,10 @@ def charge(order):
 ```
 
 ```
-10:35:36 [INFO] [billing.charges]: new order | service: billing | worker: w-3
-10:35:36 [INFO] [billing.charges]: charging | amount: 1999 | order_id: A-17 | service: billing | worker: w-3
-10:35:36 [WARNING] [billing.gateway]: timed out, retrying | attempt: 2 | order_id: A-17 | service: billing | worker: w-3
-10:35:37 [INFO] [billing.charges]: charged | order_id: A-17 | service: billing | worker: w-3
+10:35:36 [INFO] [billing.charges]: new order | worker: w-3 | service: billing
+10:35:36 [INFO] [billing.charges]: charging | amount: 1999 | order_id: A-17 | worker: w-3 | service: billing
+10:35:36 [WARNING] [billing.gateway]: timed out, retrying | attempt: 2 | order_id: A-17 | worker: w-3 | service: billing
+10:35:37 [INFO] [billing.charges]: charged | order_id: A-17 | worker: w-3 | service: billing
 ```
 
 The `order_id` appears on every line inside the block, and only there. Look at the
@@ -102,7 +102,7 @@ class JsonFormatter(logging.Formatter):
 
 
 def setup_logging():
-    context = ContextFilter(service="billing", worker="w-3")
+    context = ContextFilter(worker="w-3", service="billing")
 
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(ConsoleFormatter(
@@ -187,7 +187,7 @@ jq -c 'select(.order_id == "A-17" and .level == "WARNING")' logs.jsonl
 ```
 
 ```json
-{"timestamp":"2026-06-17T10:35:36.561665+00:00","level":"WARNING","logger":"billing.gateway","message":"timed out, retrying","attempt":2,"order_id":"A-17","service":"billing","worker":"w-3"}
+{"timestamp":"2026-06-17T10:35:36.561665+00:00","level":"WARNING","logger":"billing.gateway","message":"timed out, retrying","attempt":2,"order_id":"A-17","worker":"w-3","service":"billing"}
 ```
 
 For JSON on stdout, as containers usually need:
