@@ -1,6 +1,7 @@
 from .logger import (
     ContextVarFilter,
     GlobalContextFilter,
+    JournaldFormatter,
     JsonFormatter,
     ReadableFormatter,
     StructuredLogger,
@@ -31,6 +32,7 @@ __all__ = [
     # advanced / custom dictConfig building blocks
     "JsonFormatter",
     "ReadableFormatter",
+    "JournaldFormatter",
     "GlobalContextFilter",
     "ContextVarFilter",
 ]
