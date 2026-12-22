@@ -30,6 +30,7 @@ from boringlog import get_logger, log_context
 log = get_logger(__name__)
 
 def charge(order):
+    log.info("new order")
     with log_context(order_id=order.id):           # for every line logged inside
         log.info("charging", amount=order.amount)  # for this line only
         gateway.pay(order.amount)
@@ -37,13 +38,15 @@ def charge(order):
 ```
 
 ```
+10:35:36 [INFO] [billing.charges]: new order | service: billing | worker: w-3
 10:35:36 [INFO] [billing.charges]: charging | amount: 1999 | order_id: A-17 | service: billing | worker: w-3
 10:35:36 [WARNING] [billing.gateway]: timed out, retrying | attempt: 2 | order_id: A-17 | service: billing | worker: w-3
 10:35:37 [INFO] [billing.charges]: charged | order_id: A-17 | service: billing | worker: w-3
 ```
 
-Look at the second line. `billing.gateway` was never told about the order, and its line
-still has the `order_id`. Search for `A-17` and you get the whole story.
+The `order_id` appears on every line inside the block, and only there. Look at the
+`billing.gateway` line: that module was never told about the order. Search for `A-17`
+and you get the whole story.
 
 Need more detail? Run with `LOG_LEVEL=DEBUG`: your debug lines appear, `httpx` stays quiet.
 
